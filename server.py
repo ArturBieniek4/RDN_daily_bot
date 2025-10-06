@@ -25,7 +25,7 @@ def calcprice(row, dt):
     G13_LOW = 0.0349
     G13_MED = 0.1883
     G13_HIGH = 0.3332
-    winter = dt.month>=10 and dt.month <=3
+    winter = dt.month>=10 or dt.month <=3
     hour, price = row
     price=price/1000+0.0892
     if dt.weekday()>4 or dt in holidays.PL(): price+=G13_LOW
