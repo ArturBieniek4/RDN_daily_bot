@@ -1,10 +1,10 @@
-from datetime import datetime, timedelta
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from io import BytesIO
+
 import requests
 import holidays
 import time
-import json
-from bs4 import BeautifulSoup
+import openpyxl
 
 import dotenv
 from telegram_notifier import Notifier
@@ -12,9 +12,14 @@ from telegram_notifier import Notifier
 dotenv.load_dotenv()
 notifier = Notifier()
 
-TARGET_URL = "https://www.tge.pl/energia-elektryczna-rdn?dateShow=DATEHERE"  # Replace with your target site
-FETCH_TIME = {"hour": 14, "minute": 1}  # Fetch every day at 14:01
+TARGET_URL_TEMPLATE = (
+    "https://tge.pl/pub/TGE/A_SDAC%20{year}/RDN/"
+    "Raport_RDN_dzie_dostawy_delivery_day_{year}_{month:02d}_{day:02d}.xlsx"
+)
+FETCH_TIME = {"hour": 11, "minute": 5}  # Fetch every day at 11:05
 fetched_today = False
+last_delivery_date_sent = None
+
 
 def calcprice(row, dt):
     G13_LOW = 0.0349
@@ -39,47 +44,87 @@ def calcprice(row, dt):
     price *= 1.23
     return [hour, price]
 
-def fetch_site():
-    global fetched_today
+def _download_latest_report(last_delivery_date_sent):
+    today = date.today()
+    tomorrow = today + timedelta(days=1)
+
+    url = TARGET_URL_TEMPLATE.format(
+        year=tomorrow.year, month=tomorrow.month, day=tomorrow.day
+    )
     try:
-        today = date.today()
-        now = datetime.now()
-        if not (now.hour > 13 or (now.hour == 13 and now.minute >= 50)):
-            today -= timedelta(days=1)
-        formatted_date = today.strftime("%d-%m-%Y")
-        url = TARGET_URL.replace("DATEHERE", formatted_date)
-        print(f"Fetching site content from url {url}")
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        html = response.text
-        soup = BeautifulSoup(html, 'html.parser')
-        realdate_tag='dla dostawy w dniu '
-        realdate=html[html.find(realdate_tag)+len(realdate_tag):]
-        realdate=realdate[:realdate.find('<')]
-        rows = soup.find_all('tr')
-        table_data = []
-        for row in rows:
-            cells = row.find_all('td')
-            row_data = []
-            for cell in cells[:2]:
-                text = cell.get_text(strip=True)
-                row_data.append(text)
-            if row_data:
-                table_data.append(row_data)
-        data = [calcprice((int(row[0][:row[0].find('-')]), float(row[1].replace(',', '.').replace(' ', ''))), today) for row in table_data if row[0][0].isdigit() and '-' in row[0] and row[0][-1].isdigit()]
-        # print(data)
-        msg = realdate+"\n"
-        for v in data:
-            hr=str(v[0])+":00"
-            if len(hr)==1: hr='0'+hr
-            msg+=hr+" "+str(round(v[1], 3))+"\n"
+        response = requests.get(url, timeout=20)
+        if response.status_code == 200:
+            return response.content
+    except requests.RequestException:
+        pass
+
+    if last_delivery_date_sent == today:
+        raise requests.HTTPError("No report available for the recent dates")
+
+    url = TARGET_URL_TEMPLATE.format(
+        year=today.year, month=today.month, day=today.day
+    )
+    try:
+        response = requests.get(url, timeout=20)
+        if response.status_code == 200:
+            return response.content
+    except requests.RequestException:
+        pass
+
+    raise requests.HTTPError("No report available for the recent dates")
+
+
+def _parse_report(content: bytes):
+    workbook = openpyxl.load_workbook(BytesIO(content), data_only=True)
+    sheet = workbook["WYNIKI"]
+    hourly_data = []
+    delivery_date = None
+    for row in sheet.iter_rows(values_only=True):
+        code = row[1]
+        price = row[3]
+        if isinstance(code, str) and "_H" in code and isinstance(price, (int, float)):
+            try:
+                delivery_str, hour_code = code.split("_H")
+                delivery_candidate = datetime.strptime(delivery_str, "%d-%m-%y").date()
+                hour = int(hour_code) - 1
+            except (ValueError, TypeError):
+                continue
+            delivery_date = delivery_candidate
+            hourly_data.append((hour, float(price)))
+    if delivery_date is None or not hourly_data:
+        raise ValueError("Could not parse hourly data from report")
+    hourly_data.sort(key=lambda item: item[0])
+    return delivery_date, hourly_data
+
+
+def fetch_site():
+    global fetched_today, last_delivery_date_sent
+    try:
+        report_content = _download_latest_report(last_delivery_date_sent)
+        delivery_date, hourly_prices = _parse_report(report_content)
+        if last_delivery_date_sent == delivery_date:
+            print(
+                f"Report for {delivery_date.strftime('%d-%m-%Y')} already sent. "
+                "Waiting for the next report."
+            )
+            fetched_today = False
+            time.sleep(300)
+            return
+        data = [calcprice((hour, price), delivery_date) for hour, price in hourly_prices]
+        msg = f"Dla dostawy w dniu {delivery_date.strftime('%d-%m-%Y')}\n"
+        for hour, price in data:
+            msg += f"{hour:02d}:00 {round(price, 3)}\n"
         notifier.send_message(msg)
-        fetched_today=True
+        fetched_today = True
+        last_delivery_date_sent = delivery_date
     except requests.RequestException as e:
         print(f"Error fetching site: {e}")
-        fetched_today=False
+        fetched_today = False
         time.sleep(300)
-
+    except Exception as e:
+        print(f"Error processing report: {e}")
+        fetched_today = False
+        time.sleep(300)
 
 def schedule_fetch():
     while True:
