@@ -41,7 +41,7 @@ Run the bot with:
 python server.py
 ```
 
-The script checks the clock every minute and waits until the configured fetch time (11:05 local server time by default). When the report becomes available the bot downloads the Excel file, computes hourly prices including distribution fees and taxes, and sends a formatted summary to the configured Telegram chat.
+The script checks the clock every minute and waits until the configured fetch time (10:30 local server time by default). When the report becomes available the bot downloads the Excel file, computes hourly prices including distribution fees and taxes, and sends a formatted summary to the configured Telegram chat.
 
 If the report is not available yet, the bot keeps retrying every five minutes until it succeeds.
 

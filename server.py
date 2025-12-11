@@ -1,10 +1,9 @@
 from datetime import date, datetime, timedelta
-from io import BytesIO
 
 import requests
 import holidays
 import time
-import openpyxl
+from bs4 import BeautifulSoup
 
 import dotenv
 from telegram_notifier import Notifier
@@ -12,11 +11,8 @@ from telegram_notifier import Notifier
 dotenv.load_dotenv()
 notifier = Notifier()
 
-TARGET_URL_TEMPLATE = (
-    "https://tge.pl/pub/TGE/A_SDAC%20{year}/RDN/"
-    "Raport_RDN_dzie_dostawy_delivery_day_{year}_{month:02d}_{day:02d}.xlsx"
-)
-FETCH_TIME = {"hour": 11, "minute": 5}  # Fetch every day at 11:05
+TARGET_URL_TEMPLATE = "https://tge.pl/energia-elektryczna-rdn-tge-base?date_start={date}&iframe=1"
+FETCH_TIME = {"hour": 10, "minute": 30}  # Fetch every day at 10:30
 fetched_today = False
 last_delivery_date_sent = None
 
@@ -44,64 +40,53 @@ def calcprice(row, dt):
     price *= 1.23
     return [hour, price]
 
-def _download_latest_report(last_delivery_date_sent):
-    today = date.today()
-    tomorrow = today + timedelta(days=1)
-
-    url = TARGET_URL_TEMPLATE.format(
-        year=tomorrow.year, month=tomorrow.month, day=tomorrow.day
-    )
-    try:
-        response = requests.get(url, timeout=20)
-        if response.status_code == 200:
-            return response.content
-    except requests.RequestException:
-        pass
-
-    if last_delivery_date_sent == today:
-        raise requests.HTTPError("No report available for the recent dates")
-
-    url = TARGET_URL_TEMPLATE.format(
-        year=today.year, month=today.month, day=today.day
-    )
-    try:
-        response = requests.get(url, timeout=20)
-        if response.status_code == 200:
-            return response.content
-    except requests.RequestException:
-        pass
-
-    raise requests.HTTPError("No report available for the recent dates")
+def _download_hourly_page(trading_date: date) -> str:
+    url = TARGET_URL_TEMPLATE.format(date=trading_date.isoformat())
+    response = requests.get(url, timeout=20)
+    response.raise_for_status()
+    return response.text
 
 
-def _parse_report(content: bytes):
-    workbook = openpyxl.load_workbook(BytesIO(content), data_only=True)
-    sheet = workbook["WYNIKI"]
+def _parse_hourly_prices(content: str, trading_date: date):
+    soup = BeautifulSoup(content, "html.parser")
+    hourly_table = None
+    for table in soup.find_all("table"):
+        headers = [th.get_text(strip=True) for th in table.find_all("th")]
+        if "Czas" in headers and "Kurs (PLN/MWh)" in headers:
+            hourly_table = table
+            break
+
+    if hourly_table is None:
+        raise ValueError("Could not locate hourly price table")
+
     hourly_data = []
-    delivery_date = None
-    for row in sheet.iter_rows(values_only=True):
-        code = row[1]
-        price = row[3]
-        if isinstance(code, str) and "_H" in code and isinstance(price, (int, float)):
-            try:
-                delivery_str, hour_code = code.split("_H")
-                delivery_candidate = datetime.strptime(delivery_str, "%d-%m-%y").date()
-                hour = int(hour_code) - 1
-            except (ValueError, TypeError):
-                continue
-            delivery_date = delivery_candidate
-            hourly_data.append((hour, float(price)))
-    if delivery_date is None or not hourly_data:
-        raise ValueError("Could not parse hourly data from report")
+    for row in hourly_table.find_all("tr"):
+        cells = [td.get_text(strip=True) for td in row.find_all("td")]
+        if len(cells) < 2 or "-" not in cells[0]:
+            continue
+        try:
+            hour = int(cells[0].split("-")[0])
+            price = float(cells[1].replace(" ", "").replace(",", "."))
+        except ValueError:
+            continue
+        hourly_data.append((hour, price))
+
+    if not hourly_data:
+        raise ValueError("Could not parse hourly data from page")
+
     hourly_data.sort(key=lambda item: item[0])
+    delivery_date = trading_date + timedelta(days=1)
     return delivery_date, hourly_data
 
 
 def fetch_site():
     global fetched_today, last_delivery_date_sent
     try:
-        report_content = _download_latest_report(last_delivery_date_sent)
-        delivery_date, hourly_prices = _parse_report(report_content)
+        trading_date = date.today()
+        report_content = _download_hourly_page(trading_date)
+        delivery_date, hourly_prices = _parse_hourly_prices(
+            report_content, trading_date
+        )
         if last_delivery_date_sent == delivery_date:
             print(
                 f"Report for {delivery_date.strftime('%d-%m-%Y')} already sent. "
